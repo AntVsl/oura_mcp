@@ -64,11 +64,11 @@ Check that data flows (hits Oura's sandbox, no auth required):
 uv run python -m my_oura_mcp.smoke
 ```
 
-Connect it locally to Claude Code or Codex:
+Connect it locally — the server prints the commands with the absolute path
+already filled in, and writes nothing itself:
 
 ```bash
-claude mcp add --scope user oura -- uv --directory /path/to/oura_mcp run my-oura-mcp
-codex mcp add oura -- uv --directory /path/to/oura_mcp run my-oura-mcp
+uv run my-oura-mcp install
 ```
 
 Then ask your client for an Oura summary. The `get_status` tool reports which
@@ -96,47 +96,29 @@ pair (`YYYY-MM-DD`), plus `raw` to get Oura's untouched response.
 ## Using your own data
 
 The sandbox returns synthetic data. For your own you need an Oura application
-and a one-time authorization.
+and a one-time authorization — no review to pass, a fresh application works
+immediately.
 
-**1. Register an application** at
-[developer.ouraring.com/applications](https://developer.ouraring.com/applications):
-
-| Field | Value |
+| | What to do |
 |---|---|
-| Redirect URI | `http://localhost:8765/callback` — matched byte for byte |
-| Scopes | `daily`, `heartrate`, `tag`, `spo2`, `stress`, `heart_health` |
-| Everything else | Arbitrary; not enforced for personal applications |
+| 1 | Register an application at [developer.ouraring.com](https://developer.ouraring.com/applications) |
+| 2 | Put `OURA_CLIENT_ID` and `OURA_CLIENT_SECRET` into `.env` |
+| 3 | `uv run my-oura-mcp auth` — opens a browser, stores tokens with mode `600` |
+| 4 | Set `OURA_API_MODE=production` in `.env` |
 
-No review needed: a fresh application works immediately, capped at 10 users.
+When registering: **Redirect URI** is `http://localhost:8765/callback`, matched
+byte for byte. **Scopes** are `daily`, `heartrate`, `tag`, `spo2`, `stress`,
+`heart_health`. Everything else is arbitrary.
 
-**2. Put `OURA_CLIENT_ID` and `OURA_CLIENT_SECRET` into `.env`.**
+Tokens refresh themselves from there. Check with `my-oura-mcp auth --status`,
+forget them with `auth --logout`.
 
-**3. Authorize once:**
-
-```bash
-uv run my-oura-mcp auth
-```
-
-This starts a local server on your `OURA_REDIRECT_URI`, opens a browser, and
-stores tokens in `.oura/tokens.json` with mode `600`. The server refreshes
-them on its own from there.
-
-**4. Set `OURA_API_MODE=production`** in `.env`.
-
-Housekeeping:
-
-```bash
-uv run my-oura-mcp auth --status   # authorized? how long is the token good for?
-uv run my-oura-mcp auth --logout   # forget stored tokens
-```
-
-> Personal Access Tokens no longer work: Oura stopped issuing them in
-> December 2025. OAuth2 is the only way in.
-
-> **Refresh tokens are single-use.** Each refresh mints a new one and kills the
-> old, so two servers sharing a token store will knock each other out. The
-> symptom is a `400` mentioning single use; the cure is re-running
-> `my-oura-mcp auth` and keeping exactly one live instance.
+> Personal Access Tokens no longer work: Oura stopped issuing them in December
+> 2025.
+>
+> **Refresh tokens are single-use.** Each refresh kills the old one, so two
+> instances sharing a token store knock each other out. The symptom is a `400`
+> mentioning single use; the cure is re-running `auth` and keeping one instance.
 
 ## Configuration
 
@@ -156,87 +138,59 @@ Everything lives in `.env` (see `.env.example`). Secrets never reach git.
 
 ## Running it
 
-The same code serves both cases — only the transport differs.
+One codebase, two transports: `stdio` next to a client on this machine, HTTP on
+a server so the web clients and your phone can reach it.
 
-### Locally, in Claude Code or Codex
+### Locally
 
-```bash
-claude mcp add --scope user oura -- uv --directory /path/to/oura_mcp run my-oura-mcp
-codex mcp add oura -- uv --directory /path/to/oura_mcp run my-oura-mcp
-```
+| Client | Command |
+|---|---|
+| Claude Code | `claude mcp add --scope user oura -- uv --directory PATH run my-oura-mcp` |
+| Codex | `codex mcp add oura -- uv --directory PATH run my-oura-mcp` |
 
-`--scope user` makes the Claude Code server visible from any directory; verify
-with `claude mcp list`. Verify the Codex connection with `codex mcp list`.
+`uv run my-oura-mcp install` prints these with the absolute path already filled
+in. `--scope user` makes the server visible from any directory; without it, only
+from where the command ran. Verify with `claude mcp list` / `codex mcp list`.
 
-### Locally over HTTP, for debugging
+Nothing is exposed and no network is involved. To debug the transport itself:
+`uv run my-oura-mcp --transport http --port 8000` — no secret needed on loopback.
 
-```bash
-uv run my-oura-mcp --transport http --port 8000
-```
+### On a server
 
-No secret required on loopback.
+This is what makes the server reachable from any device, from Claude.ai and from
+ChatGPT. Step by step in **[docs/DEPLOY.md](docs/DEPLOY.md)** (Russian): how to
+let traffic in, how to move Oura authorization across, how to connect web
+clients.
 
-### Remotely, reachable from anywhere
+| Client | How it connects |
+|---|---|
+| Claude.ai, ChatGPT | OAuth. No client ID or secret to enter — the client registers itself and the consent page asks for `OURA_MCP_TOKEN` |
+| Claude Code | `claude mcp add --scope user --transport http oura URL --header "Authorization: Bearer TOKEN"` |
+| Codex | `codex mcp add oura --url URL --bearer-token-env-var OURA_MCP_TOKEN` |
 
-This is what makes the server usable from any device, Claude.ai, and ChatGPT.
-You need a host with a public address and a domain of your own.
-
-The step-by-step runbook is **[docs/DEPLOY.md](docs/DEPLOY.md)** (Russian) — how
-to let traffic in, how to move Oura authorization onto the server, and how to
-connect web clients. What follows is only what makes this path different.
-
-There are two ways to expose the server, and the choice is not cosmetic. Caddy
-with a Let's Encrypt certificate is simpler, but the certificate lands in
-Certificate Transparency, a public log, which reveals that this address hosts a
-service. A Cloudflare Tunnel opens no inbound ports at all. If a VPN lives on
-the same host, only the tunnel will do.
-
-Claude.ai and ChatGPT connect over OAuth, which `OURA_PUBLIC_URL` turns on:
-the server becomes its own authorization server with dynamic client
-registration. No client ID or secret is stored in the connector dialog; the
-client registers itself and the consent page asks for `OURA_MCP_TOKEN`.
-
-Dynamic OAuth registration is restricted to `https://claude.ai` and
-`https://chatgpt.com` by default. If another trusted client needs to connect,
-add only its exact origin to
-`OURA_OAUTH_ALLOWED_REDIRECT_ORIGINS`; the consent page shows the client and
+`OURA_PUBLIC_URL` turns OAuth on: the server becomes its own authorization
+server with dynamic client registration, restricted to `https://claude.ai` and
+`https://chatgpt.com`. Another client needs its exact origin in
+`OURA_OAUTH_ALLOWED_REDIRECT_ORIGINS`; the consent page names the client and its
 return origin before asking for the secret.
 
-Claude Code connects from any machine with a header, no OAuth involved:
-
-```bash
-claude mcp add --scope user --transport http oura https://your-domain/mcp --header "Authorization: Bearer YOUR_TOKEN"
-```
-
-Without the header, or with a wrong token, the endpoint answers `401`.
-
-Codex can use the same remote endpoint with the token kept in its environment:
-
-```bash
-export OURA_MCP_TOKEN=YOUR_TOKEN
-codex mcp add oura --url https://your-domain/mcp --bearer-token-env-var OURA_MCP_TOKEN
-```
-
-For ChatGPT, enable developer mode, then create a custom app in **Settings →
-Apps → Create** with `https://your-domain/mcp`, select OAuth, and complete the
-consent prompt while tools are scanned. ChatGPT connects to remote MCP servers;
-it cannot connect directly to a local process. See [the deployment runbook](docs/DEPLOY.md).
+Two ways to expose it, and the choice is not cosmetic. Caddy is simpler, but its
+certificate lands in Certificate Transparency — a public log revealing that this
+address hosts a service. A Cloudflare Tunnel opens no inbound ports at all.
+**If a VPN lives on the same host, only the tunnel will do.**
 
 ### Which one
 
-| | stdio, local | HTTP, remote |
+| | stdio, local | HTTP, on a server |
 |---|---|---|
-| Claude Code on this machine | yes | yes |
-| Codex on this machine | yes | yes |
+| Claude Code and Codex on this machine | yes | yes |
 | Other devices | no | yes |
-| claude.ai in the browser | no | yes |
-| ChatGPT in the browser | no | yes |
+| Claude.ai, ChatGPT, phone | no | yes, over OAuth |
 | Needs a domain and a host | no | yes |
-| Data leaves the machine | no | yes, to your host |
+| Data leaves this machine | no | yes, to your server |
 
-Keep **one live instance**: Oura's refresh token is single-use, and two servers
-sharing a token store will fight. Once the remote one is up, point Claude Code
-at it too, using step 4.
+Keep **exactly one live instance**: Oura's refresh token is single-use, and two
+servers sharing a token store will knock each other out of authorization.
 
 ## Timezone handling
 
