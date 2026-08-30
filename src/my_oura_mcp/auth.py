@@ -174,22 +174,47 @@ class OuraOAuth:
             raise AuthError(f"Ответ Oura не разобрался как JSON: {resp.text[:200]}") from exc
 
     def _explain(self, resp: httpx.Response, grant: str) -> str:
-        try:
-            detail = str(resp.json())[:300]
-        except ValueError:
-            detail = resp.text[:200]
+        """Сообщение по коду из поля "error", а не по догадке о grant_type.
 
-        if resp.status_code in (400, 401) and grant == "refresh_token":
+        RFC 6749 §5.2 разделяет две несовместимые причины: invalid_client —
+        приложение не признано (виноваты OURA_CLIENT_ID/SECRET), invalid_grant
+        — не признан токен или код. Раньше здесь стояла догадка: любой отказ
+        при обновлении объявлялся потраченным refresh-токеном. Однажды это
+        увело диагностику на день в сторону и чуть не стоило переавторизации,
+        которая ничего бы не починила.
+        """
+        payload = _error_payload(resp)
+        detail = str(payload)[:300] if payload is not None else resp.text[:200]
+        code = str(payload.get("error", "")).strip() if payload else ""
+
+        if code == "invalid_client":
+            hint = (
+                "Oura не признала само приложение — дело в OURA_CLIENT_ID / "
+                "OURA_CLIENT_SECRET, а не в токенах. Сверь их с "
+                "https://developer.ouraring.com/applications. Сохранённый "
+                "refresh-токен цел: до него Oura не дошла, так что "
+                "переавторизация не нужна и не поможет"
+            )
+        elif code == "invalid_grant" and grant == "refresh_token":
             hint = (
                 "refresh-токен отвергнут. Он одноразовый: так бывает, если тем же "
                 "токеном воспользовался другой экземпляр сервера. Держи один "
                 "живой инстанс и пройди авторизацию заново: uv run my-oura-mcp auth"
             )
-        elif resp.status_code in (400, 401):
+        elif code == "invalid_grant":
             hint = (
-                "Oura отверг код или учётные данные. Проверь OURA_CLIENT_ID / "
-                "OURA_CLIENT_SECRET и что OURA_REDIRECT_URI совпадает "
-                "посимвольно с указанным в приложении"
+                "код авторизации отвергнут — он живёт минуты и тратится один раз. "
+                "Проверь, что OURA_REDIRECT_URI совпадает посимвольно с указанным "
+                "в приложении, и пройди флоу заново"
+            )
+        elif resp.status_code in (400, 401):
+            named = f"Oura отказала (error={code})" if code else "Oura отказала"
+            hint = (
+                f"{named}. Причина не из тех, что мы различаем, — смотри ответ "
+                "целиком"
+                if grant == "refresh_token"
+                else f"{named}. Проверь OURA_CLIENT_ID / OURA_CLIENT_SECRET и что "
+                "OURA_REDIRECT_URI совпадает посимвольно с указанным в приложении"
             )
         else:
             hint = "неожиданный ответ сервера авторизации"
@@ -212,3 +237,74 @@ class OuraOAuth:
     def logout(self) -> None:
         self._store.clear()
         self._cached = None
+
+
+# --- проверка учётных данных ------------------------------------------------
+
+# Заведомо негодный refresh-токен. Oura проверяет приложение раньше токена, и
+# по коду ошибки видно, что именно она отвергла: invalid_client — приложение,
+# что угодно другое — токен, то есть с приложением всё в порядке.
+PROBE_REFRESH_TOKEN = "my-oura-mcp-credentials-probe"
+PROBE_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+
+CREDS_OK = "ok"
+CREDS_BAD = "bad"
+CREDS_UNKNOWN = "unknown"
+
+
+def _error_payload(resp: httpx.Response) -> dict | None:
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+async def verify_credentials(
+    settings: Settings, http: httpx.AsyncClient | None = None
+) -> tuple[str, str]:
+    """Признаёт ли Oura наши client_id/secret. Один запрос, ничего не меняет.
+
+    Учётные данные приложения нужны только в момент обновления токена. Пока
+    жив access-токен, сервер с неверными поднимается и сутки выглядит вполне
+    здоровым, а потом молча перестаёт отдавать данные — так и случилось на
+    VPS, где в .env остались плейсхолдеры. Проверка переносит отказ на старт,
+    то есть на момент развёртывания, когда рядом ещё есть тот, кто разворачивал.
+
+    CREDS_BAD возвращается только при определённом вердикте Oura. Любой другой
+    отказ — лимит, недоступность, оборванная сеть — это CREDS_UNKNOWN: не
+    пускать сервер из-за чужой пятисотки было бы хуже, чем пустить.
+    """
+    client_id, client_secret = settings.require_oauth()
+    body = {
+        "grant_type": "refresh_token",
+        "refresh_token": PROBE_REFRESH_TOKEN,
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }
+
+    owned = http is None
+    http = http or httpx.AsyncClient(timeout=PROBE_TIMEOUT)
+    try:
+        resp = await http.post(TOKEN_URL, data=body)
+    except httpx.TransportError as exc:
+        return CREDS_UNKNOWN, (
+            f"не удалось связаться с {TOKEN_URL} ({type(exc).__name__})"
+        )
+    finally:
+        if owned:
+            await http.aclose()
+
+    payload = _error_payload(resp)
+    code = str(payload.get("error", "")).strip() if payload else ""
+    if code == "invalid_client":
+        return CREDS_BAD, (
+            "Oura не признала приложение: OURA_CLIENT_ID / OURA_CLIENT_SECRET "
+            "неверны или относятся к удалённому приложению. Сверь их с "
+            "https://developer.ouraring.com/applications. Сохранённые токены "
+            "при этом целы — переавторизация не поможет, пока не исправлены "
+            "учётные данные"
+        )
+    if resp.status_code >= 500:
+        return CREDS_UNKNOWN, f"Oura ответила HTTP {resp.status_code}"
+    return CREDS_OK, ""

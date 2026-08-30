@@ -1,14 +1,25 @@
 import json
 import os
 import time
+from dataclasses import replace
 from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 import respx
 
-from my_oura_mcp.auth import AuthError, OuraOAuth, Tokens, TokenStore
-from my_oura_mcp.config import TOKEN_URL, Settings
+from my_oura_mcp.auth import (
+    CREDS_BAD,
+    CREDS_OK,
+    CREDS_UNKNOWN,
+    PROBE_REFRESH_TOKEN,
+    AuthError,
+    OuraOAuth,
+    Tokens,
+    TokenStore,
+    verify_credentials,
+)
+from my_oura_mcp.config import TOKEN_URL, ConfigError, Settings
 
 
 def settings(tmp_path, mode="production") -> Settings:
@@ -136,10 +147,53 @@ async def test_rejected_refresh_names_the_cause(tmp_path):
     cfg = settings(tmp_path)
     store = TokenStore(cfg.token_store)
     store.save(Tokens("a", "spent", time.time() - 1))
-    respx.post(TOKEN_URL).mock(return_value=httpx.Response(400, json={"error": "invalid"}))
+    respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(400, json={"error": "invalid_grant"})
+    )
 
     with pytest.raises(AuthError, match="одноразовый"):
         await OuraOAuth(cfg, store).access_token()
+
+
+@respx.mock
+async def test_invalid_client_blames_credentials_not_the_token(tmp_path):
+    """Тот самый случай, что стоил дня диагностики.
+
+    Oura отвергает приложение раньше, чем смотрит на токен: винить
+    refresh-токен здесь — значит отправить человека проходить авторизацию,
+    которая упрётся ровно в те же учётные данные.
+    """
+    cfg = settings(tmp_path)
+    store = TokenStore(cfg.token_store)
+    store.save(Tokens("a", "живой", time.time() - 1))
+    respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(
+            400, json={"error": "invalid_client", "error_description": "Invalid client_id."}
+        )
+    )
+
+    with pytest.raises(AuthError) as excinfo:
+        await OuraOAuth(cfg, store).access_token()
+
+    message = str(excinfo.value)
+    assert "OURA_CLIENT_ID" in message
+    assert "не поможет" in message
+    assert "одноразовый" not in message
+
+
+@respx.mock
+async def test_invalid_client_leaves_the_refresh_token_in_place(tmp_path):
+    cfg = settings(tmp_path)
+    store = TokenStore(cfg.token_store)
+    store.save(Tokens("a", "цел", time.time() - 1))
+    respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(400, json={"error": "invalid_client"})
+    )
+
+    with pytest.raises(AuthError):
+        await OuraOAuth(cfg, store).access_token()
+
+    assert store.load().refresh_token == "цел"
 
 
 async def test_no_tokens_points_at_auth_command(tmp_path):
@@ -190,6 +244,16 @@ async def test_bad_credentials_mention_redirect_uri(tmp_path):
 
 
 @respx.mock
+async def test_spent_code_is_not_called_a_refresh_problem(tmp_path):
+    cfg = settings(tmp_path)
+    respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(400, json={"error": "invalid_grant"})
+    )
+    with pytest.raises(AuthError, match="код авторизации"):
+        await OuraOAuth(cfg, TokenStore(cfg.token_store)).exchange_code("c")
+
+
+@respx.mock
 async def test_network_failure_is_explained(tmp_path):
     cfg = settings(tmp_path)
     respx.post(TOKEN_URL).mock(side_effect=httpx.ConnectError("оборвалось"))
@@ -212,3 +276,66 @@ def test_status_with_tokens(tmp_path):
     status = OuraOAuth(cfg, store).status()
     assert status["authorized"] is True
     assert status["access_token_expires_in"] == "2 дн"
+
+
+# --- проверка учётных данных на старте --------------------------------------
+
+
+@respx.mock
+async def test_probe_accepts_credentials_oura_recognises(tmp_path):
+    """Отказ по токену — свидетельство, что приложение признано."""
+    respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(400, json={"error": "invalid_grant"})
+    )
+    status, _ = await verify_credentials(settings(tmp_path))
+    assert status == CREDS_OK
+
+
+@respx.mock
+async def test_probe_catches_placeholder_credentials(tmp_path):
+    respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(400, json={"error": "invalid_client"})
+    )
+    status, why = await verify_credentials(settings(tmp_path))
+    assert status == CREDS_BAD
+    assert "OURA_CLIENT_ID" in why
+
+
+@respx.mock
+async def test_probe_never_sends_a_real_token(tmp_path):
+    """Проба не должна тратить сохранённый refresh-токен."""
+    cfg = settings(tmp_path)
+    TokenStore(cfg.token_store).save(Tokens("a", "настоящий", time.time() + 3600))
+    route = respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(400, json={"error": "invalid_grant"})
+    )
+
+    await verify_credentials(cfg)
+
+    body = route.calls[0].request.content.decode()
+    assert PROBE_REFRESH_TOKEN in body
+    assert "настоящий" not in body
+    assert TokenStore(cfg.token_store).load().refresh_token == "настоящий"
+
+
+@respx.mock
+async def test_probe_stays_silent_when_oura_is_unreachable(tmp_path):
+    """Чужая недоступность — не повод не пустить сервер."""
+    respx.post(TOKEN_URL).mock(side_effect=httpx.ConnectError("оборвалось"))
+    status, why = await verify_credentials(settings(tmp_path))
+    assert status == CREDS_UNKNOWN
+    assert "ConnectError" in why
+
+
+@respx.mock
+async def test_probe_treats_server_error_as_unknown(tmp_path):
+    respx.post(TOKEN_URL).mock(return_value=httpx.Response(503, text="down"))
+    status, _ = await verify_credentials(settings(tmp_path))
+    assert status == CREDS_UNKNOWN
+
+
+async def test_probe_requires_credentials_at_all(tmp_path):
+    cfg = settings(tmp_path)
+    bare = replace(cfg, client_id=None, client_secret=None)
+    with pytest.raises(ConfigError):
+        await verify_credentials(bare)

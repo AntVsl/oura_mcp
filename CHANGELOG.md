@@ -5,6 +5,29 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.2] — 2026-08-30
+
+### Fixed
+
+- **A rejected token refresh no longer blames the refresh token by default.**
+  Every 400/401 during a refresh was reported as a spent one-time refresh
+  token, ignoring the OAuth error code Oura actually sends. A deployment that
+  kept placeholder client credentials therefore pointed at re-authorization —
+  which could not have helped, because the same credentials guard that flow
+  too. The message now routes on `error`: `invalid_client` names the
+  credentials and states that stored tokens are intact, while `invalid_grant`
+  keeps the one-time-token explanation for refreshes and the spent-code
+  explanation for code exchange.
+
+### Added
+
+- **Startup check of the Oura application credentials.** Client credentials are
+  used only when refreshing a token, so wrong ones let the server start and
+  look healthy for as long as the access token lives — and then data quietly
+  stops arriving. In `production` the server now asks Oura at startup and
+  refuses to start on a definite `invalid_client`; an unreachable Oura only
+  warns, since someone else's outage is no reason to stay down.
+
 ## [0.4.1] — 2026-08-02
 
 ### Added
@@ -255,7 +278,8 @@ Five defects that all shared one trait — data disappeared with no error raised
   an explicit argument, breaking every request that also carried explicit
   dates.
 
-[Unreleased]: https://github.com/AntVsl/oura_mcp/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/AntVsl/oura_mcp/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/AntVsl/oura_mcp/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/AntVsl/oura_mcp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/AntVsl/oura_mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/AntVsl/oura_mcp/compare/v0.2.3...v0.3.0

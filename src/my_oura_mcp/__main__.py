@@ -16,7 +16,14 @@ import argparse
 import asyncio
 import sys
 
-from .auth import AuthError, OuraOAuth, TokenStore
+from .auth import (
+    CREDS_BAD,
+    CREDS_UNKNOWN,
+    AuthError,
+    OuraOAuth,
+    TokenStore,
+    verify_credentials,
+)
 from .config import ConfigError, Settings, load_settings
 from .http import (
     HEALTH_PATH,
@@ -150,6 +157,23 @@ def _serve(settings: Settings, argv: list[str]) -> int:
         except ConfigError as exc:
             print(f"Ошибка конфигурации: {exc}", file=sys.stderr)
             return 2
+
+        # Учётные данные приложения пускаются в ход только при обновлении
+        # токена, поэтому неверные не мешают серверу подняться и сутки
+        # выглядеть здоровым. Спрашиваем Oura сразу — отказ на старте видит
+        # тот, кто разворачивал, а не тот, у кого через день пропали данные.
+        creds, why = asyncio.run(verify_credentials(settings))
+        if creds == CREDS_BAD:
+            print(f"Отказ в запуске: {why}", file=sys.stderr)
+            return 2
+        if creds == CREDS_UNKNOWN:
+            print(
+                f"Внимание: учётные данные Oura не проверены — {why}. "
+                "Сервер поднимется; если они неверны, это выяснится при "
+                "первом обновлении токена.",
+                file=sys.stderr,
+            )
+
         oauth_client = OuraOAuth(settings, TokenStore(settings.token_store))
         provider = oauth_client.access_token
         token_status = oauth_client.status
