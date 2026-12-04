@@ -12,6 +12,7 @@ import httpx
 import pytest
 import respx
 
+from my_oura_mcp import __version__
 from my_oura_mcp.config import SANDBOX_BASE, Settings
 from my_oura_mcp.server import build
 
@@ -56,6 +57,7 @@ async def test_status_is_not_authorized_when_production_tokens_are_missing(tmp_p
     result = await mcp.call_tool("get_status", {})
     out = result[1] if isinstance(result, tuple) else result
     assert out["authorized"] is False
+    assert out["version"] == __version__
 
 
 # --- регрессия: MCP-клиент подставляет объявленный default как явный аргумент

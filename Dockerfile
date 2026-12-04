@@ -7,7 +7,7 @@ RUN pip install --no-cache-dir uv==0.11.32
 WORKDIR /app
 
 # Слой зависимостей отдельно от кода: правки в src не пересобирают окружение.
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src/ ./src/
 RUN uv sync --frozen --no-dev --no-editable

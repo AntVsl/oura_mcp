@@ -131,9 +131,10 @@ jobs:
         run: |
           VERSION=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
           for i in $(seq 1 20); do
-            SEEN=$(curl -fsSL https://pypi.org/pypi/my-oura-mcp/json | python3 -c 'import json,sys;print(json.load(sys.stdin)["info"]["version"])')
-            echo "попытка $i: PyPI отдаёт $SEEN, ждём $VERSION"
-            [ "$SEEN" = "$VERSION" ] && exit 0
+            if curl -fsSL --max-time 10 "https://pypi.org/pypi/my-oura-mcp/$VERSION/json" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["info"]["version"] == sys.argv[1] and d["urls"] else 1)' "$VERSION"; then
+              exit 0
+            fi
+            echo "попытка $i: ждём файлы $VERSION в PyPI"
             sleep 15
           done
           echo "PyPI так и не показал $VERSION" >&2

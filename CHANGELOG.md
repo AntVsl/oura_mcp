@@ -5,6 +5,12 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.3] — 2026-12-04
+
+- Return the installed package version in `get_status`.
+- Include the license in the Docker package build and verify the specific PyPI release before MCP Registry publication.
+- Link Oura’s API and MCP terms in both setup guides.
+
 ## [0.4.2] — 2026-08-30
 
 ### Fixed
@@ -278,7 +284,8 @@ Five defects that all shared one trait — data disappeared with no error raised
   an explicit argument, breaking every request that also carried explicit
   dates.
 
-[Unreleased]: https://github.com/AntVsl/oura_mcp/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/AntVsl/oura_mcp/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/AntVsl/oura_mcp/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/AntVsl/oura_mcp/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/AntVsl/oura_mcp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/AntVsl/oura_mcp/compare/v0.3.0...v0.4.0

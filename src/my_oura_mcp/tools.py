@@ -25,7 +25,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from . import shaping
+from . import __version__, shaping
 from .cache import DayCache
 from .client import TokenProvider, OuraClient, OuraError
 from .config import Settings
@@ -248,6 +248,7 @@ def register(
         """Режим работы сервера и состояние авторизации. Полезно при отладке."""
         auth = token_status() if token_status is not None else {}
         return {
+            "version": __version__,
             "mode": settings.mode,
             "base_url": settings.base_url,
             "timezone": str(settings.tz),
